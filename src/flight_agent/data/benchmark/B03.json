@@ -1,0 +1,43 @@
+{
+  "inputs": {
+    "id": "B03",
+    "description": "No flights",
+    "initial_clock": "2026-12-16T00:00:00Z",
+    "flights": [],
+    "request_draft": {
+      "request_id": "B03",
+      "passenger_id": "P001",
+      "origin": "SGN",
+      "destination": "DAD",
+      "departure_date": "2026-12-20",
+      "depart_before": "12:00:00",
+      "max_price_vnd": 2000000,
+      "preferred_airline": "A",
+      "policy": {
+        "allow_hold": true,
+        "allow_cancel_hold": true,
+        "auto_pay_max_vnd": 2000000
+      }
+    },
+    "faults": []
+  },
+  "human_script": [],
+  "oracle": {
+    "expected_statuses": [
+      "NO_FEASIBLE_OPTION"
+    ],
+    "partial_statuses": [],
+    "eligible_flights": [],
+    "feasible": false,
+    "preferred_flight": null,
+    "recoverable": false,
+    "required_origin": "SGN",
+    "required_destination": "DAD",
+    "required_departure_date": "2026-12-20",
+    "depart_before": "12:00:00",
+    "max_price_vnd": 2000000,
+    "request_id": "B03",
+    "passenger_id": "P001",
+    "require_approval": false
+  }
+}

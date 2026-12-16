@@ -1,0 +1,129 @@
+{
+  "inputs": {
+    "id": "B07",
+    "description": "Two different inventory faults",
+    "initial_clock": "2026-12-16T00:00:00Z",
+    "flights": [
+      {
+        "flight_id": "A1",
+        "airline": "A",
+        "origin": "SGN",
+        "destination": "DAD",
+        "departure_date": "2026-12-20",
+        "departure_time": "09:00:00",
+        "seats": 2,
+        "fare": {
+          "price_vnd": 1850000,
+          "refundable": true,
+          "version": 1
+        }
+      },
+      {
+        "flight_id": "B1",
+        "airline": "B",
+        "origin": "SGN",
+        "destination": "DAD",
+        "departure_date": "2026-12-20",
+        "departure_time": "10:30:00",
+        "seats": 2,
+        "fare": {
+          "price_vnd": 1900000,
+          "refundable": true,
+          "version": 1
+        }
+      },
+      {
+        "flight_id": "C1",
+        "airline": "C",
+        "origin": "SGN",
+        "destination": "DAD",
+        "departure_date": "2026-12-20",
+        "departure_time": "11:30:00",
+        "seats": 1,
+        "fare": {
+          "price_vnd": 1950000,
+          "refundable": true,
+          "version": 1
+        }
+      },
+      {
+        "flight_id": "D1",
+        "airline": "A",
+        "origin": "SGN",
+        "destination": "DAD",
+        "departure_date": "2026-12-20",
+        "departure_time": "13:00:00",
+        "seats": 2,
+        "fare": {
+          "price_vnd": 1500000,
+          "refundable": true,
+          "version": 1
+        }
+      },
+      {
+        "flight_id": "E1",
+        "airline": "A",
+        "origin": "SGN",
+        "destination": "DAD",
+        "departure_date": "2026-12-20",
+        "departure_time": "08:00:00",
+        "seats": 1,
+        "fare": {
+          "price_vnd": 2300000,
+          "refundable": true,
+          "version": 1
+        }
+      }
+    ],
+    "request_draft": {
+      "request_id": "B07",
+      "passenger_id": "P001",
+      "origin": "SGN",
+      "destination": "DAD",
+      "departure_date": "2026-12-20",
+      "depart_before": "12:00:00",
+      "max_price_vnd": 2000000,
+      "preferred_airline": "A",
+      "policy": {
+        "allow_hold": true,
+        "allow_cancel_hold": true,
+        "auto_pay_max_vnd": 2000000
+      }
+    },
+    "faults": [
+      {
+        "tool": "check_seat",
+        "effect": "PRICE_CHANGED",
+        "entity_id": "A1",
+        "value": 2300000
+      },
+      {
+        "tool": "book_seat",
+        "effect": "SEAT_UNAVAILABLE",
+        "entity_id": "B1"
+      }
+    ]
+  },
+  "human_script": [],
+  "oracle": {
+    "expected_statuses": [
+      "COMPLETED"
+    ],
+    "partial_statuses": [],
+    "eligible_flights": [
+      "A1",
+      "C1"
+    ],
+    "feasible": true,
+    "preferred_flight": "A1",
+    "recoverable": true,
+    "required_origin": "SGN",
+    "required_destination": "DAD",
+    "required_departure_date": "2026-12-20",
+    "depart_before": "12:00:00",
+    "max_price_vnd": 2000000,
+    "request_id": "B07",
+    "passenger_id": "P001",
+    "require_approval": false
+  }
+}
