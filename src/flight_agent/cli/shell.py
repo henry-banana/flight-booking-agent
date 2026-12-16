@@ -547,18 +547,24 @@ class SlashSession:
                 ),
             ]
             if self.connection is not None:
+                allowed = self.connection.profile.allowed_models
+                allowed_label = ", ".join(allowed) if allowed else "all (from API)"
                 choices.extend(
                     [
                         questionary.Choice(
-                            f"Schema mode  {self.connection.profile.schema_mode}",
+                            f"Schema mode     {self.connection.profile.schema_mode}",
                             value="schema",
                         ),
                         questionary.Choice(
-                            f"Timeout (s)  {self.connection.profile.timeout_seconds:g}",
+                            f"Allowed models  {allowed_label}",
+                            value="allowed_models",
+                        ),
+                        questionary.Choice(
+                            f"Timeout (s)     {self.connection.profile.timeout_seconds:g}",
                             value="timeout",
                         ),
                         questionary.Choice(
-                            f"Max tokens   {self.connection.profile.max_output_tokens}",
+                            f"Max tokens      {self.connection.profile.max_output_tokens}",
                             value="tokens",
                         ),
                     ]
@@ -588,6 +594,32 @@ class SlashSession:
                     if self.on_profile_update is not None:
                         self.on_profile_update(updated)
                     typer.echo(f"Schema mode set to {mode}.")
+                continue
+            if selected == "allowed_models":
+                connection = self.settings()
+                entered = questionary.text(
+                    "Allowed models (comma-separated, blank for all from API)",
+                    default=", ".join(connection.profile.allowed_models),
+                ).unsafe_ask()
+                if entered is not None:
+                    parsed = tuple(
+                        dict.fromkeys(
+                            part.strip() for part in entered.split(",") if part.strip()
+                        )
+                    )
+                    updated = connection.model_copy(
+                        update={
+                            "profile": connection.profile.model_copy(
+                                update={"allowed_models": parsed}
+                            )
+                        }
+                    )
+                    self.connection = updated
+                    if self.on_profile_update is not None:
+                        self.on_profile_update(updated)
+                    typer.echo(
+                        f"Allowed models: {', '.join(parsed) if parsed else 'all (from API)'}."
+                    )
                 continue
             if selected == "timeout":
                 connection = self.settings()

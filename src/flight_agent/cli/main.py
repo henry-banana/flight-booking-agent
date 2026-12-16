@@ -197,6 +197,8 @@ def _apply_model_override(
 
 
 def _list_models(selected: LLMConfig) -> list[str]:
+    if selected.profile.allowed_models:
+        return list(selected.profile.allowed_models)
     from flight_agent.llm.native import OpenAICompatibleModel
 
     model = OpenAICompatibleModel(selected, lambda: None)

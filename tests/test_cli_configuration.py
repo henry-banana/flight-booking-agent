@@ -1006,3 +1006,50 @@ def test_benchmark_runner_reports_progress_callback(tmp_path):
     )
     assert summary["PASS"] == 1
     assert seen == [(1, 1, "B01-01-scratch-react", "PASS")]
+
+
+def test_allowed_models_filters_model_listing_and_settings(cli_env, monkeypatch):
+    from flight_agent.configuration.loader import load_profiles
+    from flight_agent.configuration.models import Connection, CredentialReference
+    from flight_agent.configuration.storage import save_profile
+
+    binding = Connection(
+        provider_id="gemini-aistudio",
+        base_url="https://gateway.invalid/v1",
+    )
+    prof = Profile(
+        **binding.model_dump(),
+        model="gemini-3.5-flash-lite",
+        allowed_models=("gemini-3.5-flash-lite",),
+        credential=CredentialReference(
+            source="env", name="FLIGHT_LAB_TEST_KEY", binding=binding
+        ),
+    )
+    save_profile(config_path(), "gemini", prof)
+
+    from flight_agent.llm import native
+
+    def forbid_remote(*_args, **_kwargs):
+        raise AssertionError("Should not query remote API when allowed_models is set")
+
+    monkeypatch.setattr(native, "OpenAICompatibleModel", forbid_remote)
+
+    listed = cli_env.invoke(cli.app, ["--list-models"])
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.output) == ["gemini-3.5-flash-lite"]
+
+    provide_answers(
+        monkeypatch,
+        texts=["gemini-3.5-flash-lite, gemini-2.5-flash-lite"],
+        selects=["allowed_models", "back"],
+        confirms=[],
+    )
+    slash_input(monkeypatch, ["/settings", "/quit"])
+    res = cli_env.invoke(cli.app, [])
+    assert res.exit_code == 0, res.output
+    assert "Allowed models: gemini-3.5-flash-lite, gemini-2.5-flash-lite." in res.output
+    reloaded = load_profiles(config_path()).profiles["gemini"]
+    assert reloaded.allowed_models == (
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+    )

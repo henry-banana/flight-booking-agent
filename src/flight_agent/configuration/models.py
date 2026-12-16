@@ -63,6 +63,7 @@ class CredentialReference(Record):
 
 class Profile(Connection):
     model: Identifier
+    allowed_models: tuple[Identifier, ...] = ()
     credential: CredentialReference | None = None
     temperature: float | None = 0
     timeout_seconds: float = Field(default=30, gt=0)
