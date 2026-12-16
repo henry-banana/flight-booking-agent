@@ -1,0 +1,1003 @@
+import json
+import sys
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time, timedelta
+from importlib.metadata import version
+from pathlib import Path
+from typing import Annotated, Any, Literal, NoReturn
+from uuid import uuid4
+
+import questionary
+import typer
+from pydantic import SecretStr, ValidationError
+from rich.console import Console
+
+from flight_agent.application.composition import VARIANTS, open_run
+from flight_agent.application.intake import (
+    build_live_catalog,
+    extract_request,
+    parse_vnd,
+)
+from flight_agent.configuration.loader import (
+    ConfigSources,
+    ConfigurationError,
+    config_path,
+    load_profiles,
+    resolve_config,
+)
+from flight_agent.configuration.models import (
+    BoundKey,
+    Connection,
+    CredentialReference,
+    FakeConfig,
+    LLMConfig,
+    Profile,
+    UserSettings,
+)
+from flight_agent.configuration.storage import (
+    load_settings,
+    reset_profile,
+    save_profile,
+    save_settings,
+    write_json,
+)
+from flight_agent.domain.models import PermissionPolicy, RequestDraft
+from flight_agent.environment.scenarios import ScenarioInputs, load_scenario
+from flight_agent.evaluation.live_gate import require_live_profile, require_pilot
+from flight_agent.evaluation.manifest import PROFILES, build_manifest
+from flight_agent.evaluation.runner import BenchmarkRunner, response_for
+from flight_agent.llm.compatibility import check_compatibility
+from flight_agent.llm.contracts import ModelError
+
+from .shell import SlashSession
+from .transcript import (
+    BookingTranscript,
+    render_approval,
+    render_request_confirmation,
+    render_result,
+)
+
+app = typer.Typer(
+    no_args_is_help=False,
+    help="Flight Booking Agent: interactive Pi-style CLI and one-shot runner.",
+)
+config_app = typer.Typer(no_args_is_help=True)
+models_app = typer.Typer(no_args_is_help=True)
+app.add_typer(config_app, name="config")
+app.add_typer(models_app, name="models")
+console = Console()
+
+
+def output(data: object) -> None:
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+
+
+def fail(message: str, code: int = 2) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+def _prompt(name: str, default: str = "") -> str:
+    value = questionary.text(name, default=default).unsafe_ask()
+    if value is None:
+        raise KeyboardInterrupt
+    return str(value)
+
+
+def _setup(name: str, editing: bool = False) -> LLMConfig | None:
+    if not _interactive():
+        fail(
+            "Setup needs a terminal. Edit config.json and select a private credential source for automation."
+        )
+    directory = config_path()
+    previous = load_profiles(directory).profiles.get(name) if editing else None
+    provider = _prompt("Provider label", previous.provider_id if previous else "")
+    endpoint = _prompt("API base URL", previous.base_url if previous else "https://")
+    model = _prompt("Model ID", previous.model if previous else "")
+    allow_http = bool(
+        endpoint.startswith("http://")
+        and questionary.confirm(
+            "Allow cleartext HTTP for this loopback endpoint?", default=False
+        ).unsafe_ask()
+    )
+    binding = Connection(
+        provider_id=provider, base_url=endpoint, allow_loopback_http=allow_http
+    )
+    selected_schema: Literal["prompt", "native"] = "prompt"
+    if editing:
+        chosen_schema = questionary.select(
+            "Structured plan output",
+            choices=["prompt", "native"],
+            default=previous.schema_mode if previous else "prompt",
+        ).unsafe_ask()
+        if chosen_schema not in {"prompt", "native"}:
+            raise KeyboardInterrupt
+        selected_schema = "native" if chosen_schema == "native" else "prompt"
+    source = questionary.select(
+        "Credential source",
+        choices=["environment variable", "session-only key", "save key locally"],
+    ).unsafe_ask()
+    key = None
+    reference: CredentialReference | None
+    if source == "environment variable":
+        reference = CredentialReference(
+            source="env", name=_prompt("Environment variable name"), binding=binding
+        )
+    elif source in {"session-only key", "save key locally"}:
+        entered = questionary.password("API key").unsafe_ask()
+        if entered is None:
+            raise KeyboardInterrupt
+        key = BoundKey(binding=binding, key=SecretStr(entered))
+        reference = (
+            CredentialReference(
+                source="stored", credential_id=uuid4().hex, binding=binding
+            )
+            if source == "save key locally"
+            else None
+        )
+    else:
+        raise KeyboardInterrupt
+    profile = Profile(
+        **binding.model_dump(),
+        model=model,
+        credential=reference,
+        schema_mode=selected_schema,
+    )
+    resolved = resolve_config(
+        ConfigSources(
+            directory=directory, profile=profile, profile_name=name, session=key
+        )
+    )
+    assert isinstance(resolved, LLMConfig)
+    if questionary.confirm(
+        "Run the compatibility check now?", default=False
+    ).unsafe_ask():
+        _test_connection(resolved)
+    if (
+        reference is not None
+        and questionary.confirm("Save this profile?", default=True).unsafe_ask()
+    ):
+        save_profile(directory, name, profile, key)
+        typer.echo(f"Saved profile {name}.")
+    elif reference is None:
+        typer.echo("The key is available in this interactive session only.")
+    return resolved
+
+
+def _configured(profile: str | None, offline: bool):
+    return resolve_config(ConfigSources(profile_name=profile, offline=offline))
+
+
+def _apply_model_override(
+    selected: LLMConfig | FakeConfig, model: str | None
+) -> LLMConfig | FakeConfig:
+    if model is None:
+        return selected
+    if not isinstance(selected, LLMConfig):
+        fail("Cannot combine --model with --offline.")
+    model_id = model.strip()
+    if not model_id:
+        fail("Model ID cannot be empty.")
+    return selected.model_copy(
+        update={"profile": selected.profile.model_copy(update={"model": model_id})}
+    )
+
+
+def _list_models(selected: LLMConfig) -> list[str]:
+    from flight_agent.llm.native import OpenAICompatibleModel
+
+    model = OpenAICompatibleModel(selected, lambda: None)
+    try:
+        return [
+            item.id
+            for item in model.client.models.list(
+                timeout=selected.profile.timeout_seconds
+            ).data
+        ]
+    finally:
+        if hasattr(model, "close"):
+            model.close()
+
+
+def _list_models_safe(selected: LLMConfig) -> list[str]:
+    from openai import OpenAIError
+
+    try:
+        return _list_models(selected)
+    except (OpenAIError, NotImplementedError, OSError):
+        return []
+
+
+def _save_user_settings(runtime: str, pattern: str, scenario: str) -> None:
+    validated = UserSettings.model_validate(
+        {"runtime": runtime, "pattern": pattern, "scenario": scenario}
+    )
+    save_settings(config_path(), validated)
+
+
+def _save_profile_update(updated: LLMConfig) -> None:
+    directory = config_path()
+    profiles = load_profiles(directory).profiles
+    if updated.profile_name in profiles:
+        save_profile(directory, updated.profile_name, updated.profile)
+
+
+def _prompt_iata(label: str, default: str = "") -> str:
+    while True:
+        raw = _prompt(label, default).strip().upper()
+        if len(raw) == 3 and raw.isalpha():
+            return raw
+        typer.echo("Enter a 3-letter airport code (for example SGN).", err=True)
+
+
+def _prompt_date(label: str, default: str = "") -> date:
+    while True:
+        raw = _prompt(label, default).strip()
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            typer.echo("Enter a date in YYYY-MM-DD format.", err=True)
+
+
+def _prompt_vnd(label: str, default: str = "") -> int:
+    while True:
+        raw = _prompt(label, default)
+        try:
+            return parse_vnd(raw)
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+
+
+def _prompt_optional_time(label: str, default: str = "") -> time | None:
+    while True:
+        raw = _prompt(label, default).strip()
+        if not raw:
+            return None
+        try:
+            return time.fromisoformat(raw)
+        except ValueError:
+            typer.echo("Enter time as HH:MM (or leave blank for any).", err=True)
+
+
+def _prompt_clarification_field(field: str) -> str | int:
+    if field == "max_price_vnd":
+        return _prompt_vnd("Max price (VND, e.g. 2000000 or 2tr)")
+    if field in {"origin", "destination"}:
+        return _prompt_iata(f"{field.capitalize()} (3-letter IATA, e.g. SGN)")
+    if field == "departure_date":
+        return _prompt_date("Departure date (YYYY-MM-DD)").isoformat()
+    return _prompt(field)
+
+
+def _collect_book_draft(initial: RequestDraft | None = None) -> RequestDraft:
+    default_date = (
+        initial.departure_date.isoformat()
+        if initial and initial.departure_date
+        else (date.today() + timedelta(days=3)).isoformat()
+    )
+    origin = _prompt_iata(
+        "Origin airport (3-letter IATA)",
+        initial.origin if initial and initial.origin else "SGN",
+    )
+    while True:
+        destination = _prompt_iata(
+            "Destination airport (3-letter IATA)",
+            initial.destination if initial and initial.destination else "DAD",
+        )
+        if destination != origin:
+            break
+        typer.echo("Origin and destination must differ.", err=True)
+    dep_date = _prompt_date("Departure date (YYYY-MM-DD)", default_date)
+    max_price = _prompt_vnd(
+        "Max price (VND, e.g. 2000000 or 2tr)",
+        str(initial.max_price_vnd) if initial and initial.max_price_vnd else "2000000",
+    )
+    depart_before = _prompt_optional_time(
+        "Depart before (HH:MM, optional)",
+        initial.depart_before.strftime("%H:%M")
+        if initial and initial.depart_before
+        else "",
+    )
+    preferred_airline = (
+        _prompt(
+            "Preferred airline code (optional)",
+            initial.preferred_airline if initial and initial.preferred_airline else "",
+        ).strip()
+        or None
+    )
+    return RequestDraft(
+        request_id=initial.request_id if initial else f"REQ-{uuid4().hex[:6].upper()}",
+        passenger_id=initial.passenger_id if initial else "USER",
+        origin=origin,
+        destination=destination,
+        departure_date=dep_date,
+        depart_before=depart_before,
+        max_price_vnd=max_price,
+        preferred_airline=preferred_airline,
+        policy=PermissionPolicy(
+            allow_hold=True,
+            allow_cancel_hold=True,
+            auto_pay_max_vnd=None,
+            require_nonrefundable_approval=True,
+        ),
+    )
+
+
+def _extract_request_with_spinner(text: str, selected: LLMConfig) -> RequestDraft:
+    from flight_agent.llm.native import OpenAICompatibleModel
+
+    model = OpenAICompatibleModel(selected, lambda: None)
+    try:
+        if _interactive():
+            with console.status("Understanding request...", spinner="dots"):
+                return extract_request(text, model)
+        return extract_request(text, model)
+    finally:
+        if hasattr(model, "close"):
+            model.close()
+
+
+def _run_freeform_request(
+    runtime: str,
+    pattern: str,
+    text: str,
+    selected: LLMConfig,
+    *,
+    json_output: bool = False,
+    non_interactive: bool = False,
+    auto_confirm_request: bool = False,
+    on_usage: Callable[[int, int], None] | None = None,
+) -> None:
+    draft = _extract_request_with_spinner(text, selected)
+    if non_interactive:
+        if not auto_confirm_request:
+            if json_output:
+                output(
+                    {
+                        "status": "AWAITING_CONFIRMATION",
+                        "request_draft": draft.model_dump(mode="json"),
+                    }
+                )
+            else:
+                render_request_confirmation(console, draft)
+                typer.echo(
+                    "Extracted booking request requires confirmation. "
+                    "Re-run interactively or pass --yes to confirm constraints "
+                    "(payment still requires approval).",
+                    err=True,
+                )
+            raise typer.Exit(3)
+        _run_inputs(
+            runtime,
+            pattern,
+            build_live_catalog(draft),
+            selected,
+            json_output,
+            True,
+            show_transcript=False,
+            on_usage=on_usage,
+        )
+        return
+
+    while True:
+        render_request_confirmation(console, draft)
+        action = questionary.select(
+            "Proceed with this booking request?",
+            choices=["Confirm and run", "Edit fields", "Cancel"],
+        ).unsafe_ask()
+        if action == "Confirm and run":
+            break
+        if action == "Edit fields":
+            draft = _collect_book_draft(draft)
+            continue
+        typer.echo("Request cancelled.")
+        return
+
+    _run_inputs(
+        runtime,
+        pattern,
+        build_live_catalog(draft),
+        selected,
+        False,
+        False,
+        show_transcript=True,
+        on_usage=on_usage,
+    )
+
+
+def _run_book_form(
+    runtime: str,
+    pattern: str,
+    selected: LLMConfig,
+    *,
+    on_usage: Callable[[int, int], None] | None = None,
+) -> None:
+    draft = _collect_book_draft()
+    render_request_confirmation(console, draft)
+    if not questionary.confirm(
+        "Start booking with these constraints?", default=True
+    ).unsafe_ask():
+        typer.echo("Request cancelled.")
+        return
+    _run_inputs(
+        runtime,
+        pattern,
+        build_live_catalog(draft),
+        selected,
+        False,
+        False,
+        show_transcript=True,
+        on_usage=on_usage,
+    )
+
+
+@app.callback(invoke_without_command=True)
+def entry(
+    ctx: typer.Context,
+    print_mode: Annotated[
+        bool,
+        typer.Option("--print", "-p", help="Run one booking or scenario and exit."),
+    ] = False,
+    request: Annotated[
+        str | None,
+        typer.Option(
+            "--request",
+            "-r",
+            help="Natural-language flight booking request.",
+        ),
+    ] = None,
+    scenario: Annotated[
+        str | None, typer.Option("--scenario", "-s", help="Scenario ID (B01-B20).")
+    ] = None,
+    runtime: Annotated[
+        str | None,
+        typer.Option(help="Execution runtime (scratch or framework)."),
+    ] = None,
+    pattern: Annotated[
+        str | None,
+        typer.Option(help="Agent pattern (react, plan-execute, or hybrid)."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model", "-m", help="Override model ID for this run or session."
+        ),
+    ] = None,
+    profile: Annotated[
+        str | None, typer.Option(help="Saved connection profile name.")
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="JSON output in print mode.")
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Confirm extracted constraints in --print --request mode (never auto-approves payment).",
+        ),
+    ] = False,
+    list_models_flag: Annotated[
+        bool,
+        typer.Option(
+            "--list-models",
+            help="List available models from the configured endpoint and exit.",
+        ),
+    ] = False,
+    offline: Annotated[bool, typer.Option(hidden=True)] = False,
+    live: Annotated[bool, typer.Option(hidden=True)] = False,
+    show_version: Annotated[
+        bool, typer.Option("--version", "-v", help="Show version and exit.")
+    ] = False,
+) -> None:
+    if show_version:
+        typer.echo(f"flight-agent {version('flight-agent')}")
+        raise typer.Exit()
+    if ctx.invoked_subcommand is not None:
+        return
+    if list_models_flag:
+        models_list(profile)
+        return
+
+    saved = load_settings(config_path())
+    resolved_runtime = runtime or saved.runtime
+    resolved_pattern = pattern or saved.pattern
+    resolved_scenario = scenario or saved.scenario
+
+    if print_mode:
+        if request is not None:
+            if offline:
+                fail("Cannot combine --request with --offline.")
+            if not any(
+                choice.runtime == resolved_runtime
+                and choice.pattern == resolved_pattern
+                for choice in VARIANTS
+            ):
+                fail("Unknown runtime or pattern.")
+            try:
+                selected = _apply_model_override(_configured(profile, False), model)
+                assert isinstance(selected, LLMConfig)
+                _run_freeform_request(
+                    resolved_runtime,
+                    resolved_pattern,
+                    request,
+                    selected,
+                    json_output=json_output,
+                    non_interactive=True,
+                    auto_confirm_request=yes,
+                )
+            except (ConfigurationError, ValueError, FileNotFoundError) as exc:
+                fail(str(exc))
+            except ModelError as exc:
+                fail(f"Model error ({exc.category}).", 4)
+            except KeyboardInterrupt:
+                fail(
+                    "Run interrupted. Review the simulated booking state before retrying.",
+                    130,
+                )
+            return
+        _run_command(
+            resolved_runtime,
+            resolved_pattern,
+            resolved_scenario,
+            offline,
+            live,
+            profile,
+            json_output,
+            True,
+            model=model,
+        )
+        return
+
+    if not _interactive():
+        typer.echo(ctx.get_help())
+        return
+    if json_output:
+        fail("Use --print with --json.")
+    if offline and live:
+        fail("Choose one of --offline and --live.")
+    if not any(
+        choice.runtime == resolved_runtime and choice.pattern == resolved_pattern
+        for choice in VARIANTS
+    ):
+        fail("Unknown runtime or pattern.")
+    if offline:
+        fail("Use --offline with --print for verification.")
+
+    connection: LLMConfig | None = None
+    try:
+        saved_name = profile or load_profiles(config_path()).default_profile
+        if saved_name or live:
+            loaded = _configured(saved_name, False)
+            if isinstance(loaded, LLMConfig):
+                connection = loaded
+    except ConfigurationError as error:
+        if live or profile:
+            fail(str(error))
+        typer.echo(f"Could not load the default profile: {error}", err=True)
+
+    if model is not None:
+        if connection is None:
+            fail("Use --model with a configured profile.")
+        overridden = _apply_model_override(connection, model)
+        assert isinstance(overridden, LLMConfig)
+        connection = overridden
+
+    session = SlashSession(
+        setup=_setup,
+        run_booking=lambda selected_runtime, selected_pattern, selected_scenario, settings: (
+            _run(
+                selected_runtime,
+                selected_pattern,
+                selected_scenario,
+                settings,
+                False,
+                False,
+                show_transcript=True,
+                on_usage=session.record_usage,
+            )
+        ),
+        test_connection=_test_connection,
+        run_benchmark=lambda bench_profile, selected, resume, pilot: _benchmark(
+            selected, profile=bench_profile, resume=resume, pilot_id=pilot
+        ),
+        runtime=resolved_runtime,
+        pattern=resolved_pattern,
+        scenario=resolved_scenario,
+        version=version("flight-agent"),
+        connection=connection,
+        list_models=_list_models_safe,
+        on_settings_change=_save_user_settings,
+        on_profile_update=_save_profile_update,
+        run_request=lambda selected_runtime, selected_pattern, text, settings: (
+            _run_freeform_request(
+                selected_runtime,
+                selected_pattern,
+                text,
+                settings,
+                on_usage=session.record_usage,
+            )
+        ),
+        run_book_form=lambda selected_runtime, selected_pattern, settings: (
+            _run_book_form(
+                selected_runtime,
+                selected_pattern,
+                settings,
+                on_usage=session.record_usage,
+            )
+        ),
+        initial_request=request,
+    )
+    session.serve()
+
+
+@config_app.command("setup")
+def config_setup(name: str = "default") -> None:
+    try:
+        _setup(name)
+    except (ConfigurationError, ValidationError) as exc:
+        fail(
+            str(exc)
+            if isinstance(exc, ConfigurationError)
+            else "Invalid profile settings"
+        )
+    except KeyboardInterrupt:
+        fail("Setup cancelled.", 130)
+    except ModelError as exc:
+        fail(f"Compatibility check stopped ({exc.category}).", 4)
+
+
+@config_app.command("edit")
+def config_edit(name: str = "default") -> None:
+    try:
+        _setup(name, editing=True)
+    except (ConfigurationError, ValidationError) as exc:
+        fail(
+            str(exc)
+            if isinstance(exc, ConfigurationError)
+            else "Invalid profile settings"
+        )
+    except KeyboardInterrupt:
+        fail("Edit cancelled.", 130)
+    except ModelError as exc:
+        fail(f"Compatibility check stopped ({exc.category}).", 4)
+
+
+@config_app.command("show")
+def config_show(profile: str | None = None) -> None:
+    try:
+        selected = _configured(profile, False)
+        output(
+            selected.public()
+            if isinstance(selected, LLMConfig)
+            else selected.model_dump()
+        )
+    except ConfigurationError as exc:
+        fail(str(exc))
+
+
+@config_app.command("reset")
+def config_reset(name: str = "default", yes: bool = False) -> None:
+    if not yes and (
+        not _interactive() or not typer.confirm(f"Reset saved profile {name}?")
+    ):
+        fail("Reset cancelled. Use --yes for noninteractive reset.")
+    try:
+        reset_profile(config_path(), name)
+    except (ConfigurationError, OSError) as exc:
+        fail(str(exc))
+
+
+def _test_connection(selected: LLMConfig) -> None:
+    report = check_compatibility(selected)
+    write_json(
+        config_path() / "compatibility.json",
+        {**report, "verified_at": datetime.now(UTC).isoformat()},
+    )
+    output(report)
+
+
+@config_app.command("test")
+def config_test(profile: str | None = None) -> None:
+    try:
+        selected = _configured(profile, False)
+        assert isinstance(selected, LLMConfig)
+        _test_connection(selected)
+    except ConfigurationError as exc:
+        fail(str(exc))
+    except ModelError as exc:
+        fail(f"Compatibility check stopped ({exc.category}).", 4)
+
+
+@models_app.command("list")
+def models_list(profile: str | None = None) -> None:
+    from openai import OpenAIError
+
+    try:
+        selected = _configured(profile, False)
+        assert isinstance(selected, LLMConfig)
+        output(_list_models(selected))
+    except ConfigurationError as exc:
+        fail(str(exc))
+    except (OpenAIError, NotImplementedError):
+        fail("Model listing was unavailable. Enter a known model ID in the profile.", 4)
+
+
+def _run_command(
+    runtime: str,
+    pattern: str,
+    scenario: str,
+    offline: bool,
+    live: bool,
+    profile: str | None,
+    json_output: bool,
+    non_interactive: bool,
+    *,
+    model: str | None = None,
+) -> None:
+    if offline and live:
+        fail("Choose one of --offline and --live.")
+    if offline and model is not None:
+        fail("Cannot combine --model with --offline.")
+    try:
+        selected = _apply_model_override(_configured(profile, offline), model)
+        _run(
+            runtime,
+            pattern,
+            scenario,
+            selected,
+            json_output,
+            non_interactive,
+        )
+    except (ConfigurationError, ValueError, FileNotFoundError) as exc:
+        fail(str(exc))
+    except KeyboardInterrupt:
+        fail(
+            "Run interrupted. Review the simulated booking state before retrying.", 130
+        )
+
+
+@app.command(help="Run one scenario directly (same runner as flight-agent -p).")
+def run(
+    runtime: str = "scratch",
+    pattern: str = "react",
+    scenario: Annotated[str, typer.Option("--scenario", "-s")] = "B01",
+    model: Annotated[str | None, typer.Option("--model", "-m")] = None,
+    offline: Annotated[bool, typer.Option(hidden=True)] = False,
+    live: Annotated[bool, typer.Option(hidden=True)] = False,
+    profile: str | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    non_interactive: bool = False,
+) -> None:
+    _run_command(
+        runtime,
+        pattern,
+        scenario,
+        offline,
+        live,
+        profile,
+        json_output,
+        non_interactive,
+        model=model,
+    )
+
+
+def _run(
+    runtime: str,
+    pattern: str,
+    scenario: str,
+    selected: LLMConfig | FakeConfig,
+    json_output: bool,
+    non_interactive: bool,
+    *,
+    show_transcript: bool = False,
+    on_usage: Callable[[int, int], None] | None = None,
+) -> None:
+    case = load_scenario(scenario)
+    _run_inputs(
+        runtime,
+        pattern,
+        case.inputs,
+        selected,
+        json_output,
+        non_interactive,
+        human_script=case.human_script,
+        show_transcript=show_transcript,
+        on_usage=on_usage,
+    )
+
+
+def _run_inputs(
+    runtime: str,
+    pattern: str,
+    inputs: ScenarioInputs,
+    selected: LLMConfig | FakeConfig,
+    json_output: bool,
+    non_interactive: bool,
+    *,
+    human_script: tuple[dict[str, Any], ...] = (),
+    show_transcript: bool = False,
+    on_usage: Callable[[int, int], None] | None = None,
+) -> None:
+    variant = next(
+        (
+            variant
+            for variant in VARIANTS
+            if variant.runtime == runtime and variant.pattern == pattern
+        ),
+        None,
+    )
+    if variant is None:
+        fail("Unknown runtime or pattern.")
+    transcript = (
+        BookingTranscript(console, on_usage=on_usage) if show_transcript else None
+    )
+    if transcript is not None and isinstance(selected, LLMConfig):
+        console.print(
+            f"{inputs.id} | {variant} | {selected.profile.model}",
+            style="cyan",
+            markup=False,
+        )
+    session = open_run(
+        variant, inputs, selected, on_event=transcript.emit if transcript else None
+    )
+    try:
+        result = session.start(inputs.request_draft)
+        responses = iter(human_script)
+        while result.handoff is not None and result.status.paused:
+            handoff = result.handoff
+            supplied: dict[str, Any] | None
+            if _interactive() and not non_interactive:
+                if handoff.kind == "approval":
+                    render_approval(console, handoff)
+                    supplied = {
+                        "approved": typer.confirm(handoff.question, default=False)
+                    }
+                else:
+                    missing = handoff.relevant_state.get("missing_fields")
+                    assert isinstance(missing, list)
+                    supplied = {
+                        field: _prompt_clarification_field(field)
+                        for field in missing
+                        if isinstance(field, str)
+                    }
+            elif isinstance(selected, FakeConfig):
+                supplied = next(responses, None)
+                if supplied is None:
+                    break
+            else:
+                break
+            result = session.resume(response_for(handoff, supplied))
+        if json_output:
+            output(result.model_dump(mode="json"))
+        elif show_transcript:
+            render_result(console, result, transcript)
+        else:
+            console.print(f"Simulation | {variant}", markup=False)
+            console.print(result.summary, markup=False)
+            if result.handoff:
+                for effect in result.handoff.side_effects:
+                    console.print(effect, markup=False)
+        if result.status.value not in {"COMPLETED", "NO_FEASIBLE_OPTION"}:
+            raise typer.Exit(
+                3
+                if result.status.paused or result.status.value == "APPROVAL_DENIED"
+                else 4
+            )
+    finally:
+        if transcript is not None:
+            transcript.stop()
+        session.close()
+
+
+@app.command(help="Run a benchmark profile across all 6 variants.")
+def benchmark(
+    profile: str = "smoke",
+    offline: Annotated[bool, typer.Option(hidden=True)] = False,
+    live: Annotated[bool, typer.Option(hidden=True)] = False,
+    connection: str | None = None,
+    resume: str | None = None,
+    seed: int = 42,
+    scenario: Annotated[list[str] | None, typer.Option()] = None,
+    variant: Annotated[list[str] | None, typer.Option()] = None,
+    repetitions: int | None = None,
+    output_dir: Path = Path("artifacts/experiments"),
+    pilot_id: str | None = None,
+    concurrency: int = 1,
+    input_usd_per_million: float | None = None,
+    output_usd_per_million: float | None = None,
+) -> None:
+    if offline and live:
+        fail("Choose one of --offline and --live.")
+    if (input_usd_per_million is None) != (output_usd_per_million is None) or any(
+        rate is not None and rate < 0
+        for rate in (input_usd_per_million, output_usd_per_million)
+    ):
+        fail("Provide both nonnegative USD rates or omit both.")
+    if profile not in PROFILES:
+        fail(f"Choose profile: {', '.join(PROFILES)}")
+    try:
+        selected = _configured(connection, offline)
+        _benchmark(
+            selected,
+            profile=profile,
+            resume=resume,
+            seed=seed,
+            scenario=scenario,
+            variant=variant,
+            repetitions=repetitions,
+            output_dir=output_dir,
+            pilot_id=pilot_id,
+            concurrency=concurrency,
+            input_usd_per_million=input_usd_per_million,
+            output_usd_per_million=output_usd_per_million,
+        )
+    except (ValueError, OSError) as exc:
+        fail(str(exc))
+    except KeyboardInterrupt:
+        fail(
+            "Benchmark interrupted. The run directory retains completed attempts.", 130
+        )
+
+
+def _benchmark(
+    selected: LLMConfig | FakeConfig,
+    *,
+    profile: str = "smoke",
+    resume: str | None = None,
+    seed: int = 42,
+    scenario: list[str] | None = None,
+    variant: list[str] | None = None,
+    repetitions: int | None = None,
+    output_dir: Path = Path("artifacts/experiments"),
+    pilot_id: str | None = None,
+    concurrency: int = 1,
+    input_usd_per_million: float | None = None,
+    output_usd_per_million: float | None = None,
+) -> None:
+    live = isinstance(selected, LLMConfig)
+    if isinstance(selected, LLMConfig):
+        require_live_profile(selected, config_path())
+    runner = BenchmarkRunner(output_dir)
+    if resume:
+        result = runner.resume(resume, selected)
+    else:
+        settings = (
+            selected.public()
+            if isinstance(selected, LLMConfig)
+            else selected.model_dump()
+        )
+        settings.update(
+            benchmark_scenarios=scenario or [],
+            benchmark_variants=variant or [],
+            benchmark_repetitions=repetitions,
+        )
+        if input_usd_per_million is not None:
+            settings["benchmark_usd_per_million"] = [
+                input_usd_per_million,
+                output_usd_per_million,
+            ]
+        manifest = build_manifest(
+            profile,
+            settings,
+            offline=not live,
+            seed=seed,
+            scenarios=tuple(scenario or ()),
+            variants=tuple(variant or ()),
+            repetitions=repetitions,
+            concurrency=concurrency,
+        )
+        if live:
+            require_pilot(output_dir, pilot_id, manifest)
+            if pilot_id:
+                manifest = manifest.model_copy(
+                    update={"inputs": {**manifest.inputs, "pilot_id": pilot_id}}
+                )
+        result = runner.run(manifest, selected)
+    output(result)
+    if result["assessed"] != result["planned"]:
+        raise typer.Exit(4)
