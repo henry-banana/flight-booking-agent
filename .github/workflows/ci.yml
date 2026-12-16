@@ -1,0 +1,21 @@
+name: Offline checks
+on: [push, pull_request]
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --all-extras
+      - run: uv run --locked pytest -m 'not live'
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy src
+  scratch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --extra scratch
+      - run: uv run --no-sync python -c "from importlib.util import find_spec; assert find_spec('langchain') is None and find_spec('langgraph') is None"
+      - run: uv run --no-sync flight-agent run --offline --runtime scratch --pattern react --scenario B01
