@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -360,7 +359,7 @@ class LiveKeyWatcher:
     def __enter__(self) -> Self:
         if (
             self._transcript is not None
-            and os.name == "nt"
+            and sys.platform == "win32"
             and sys.stdin.isatty()
             and sys.stdout.isatty()
         ):
@@ -376,6 +375,8 @@ class LiveKeyWatcher:
             self._thread = None
 
     def _poll(self) -> None:
+        if sys.platform != "win32":
+            return
         import msvcrt
 
         assert self._transcript is not None
