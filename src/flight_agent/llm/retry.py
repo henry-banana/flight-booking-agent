@@ -36,6 +36,7 @@ def invoke_with_retry[T](
     timeout: float,
     max_retries: int,
     on_attempt: Callable[[], Any],
+    on_retry: Callable[[int, int, float, str], Any] | None = None,
 ) -> T:
     deadline = time.monotonic() + timeout
     for attempt in range(max_retries + 1):
@@ -58,5 +59,7 @@ def invoke_with_retry[T](
             )
             if time.monotonic() + delay >= deadline:
                 raise error from None
+            if on_retry is not None:
+                on_retry(attempt + 1, max_retries, delay, error.category)
             time.sleep(delay)
     raise AssertionError("Retry loop requires nonnegative retries")

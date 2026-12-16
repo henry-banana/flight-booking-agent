@@ -1,3 +1,4 @@
+import shutil
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,7 +12,8 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.history import FileHistory, History, InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.styles import Style
 from pydantic import ValidationError
 
@@ -27,22 +29,27 @@ from flight_agent.evaluation.manifest import PROFILES
 from flight_agent.llm.contracts import ModelError
 
 from .transcript import format_tokens
+from .widgets import can_use_tui_picker, fuzzy_match, pick_model_searchable
 
 SCENARIOS = tuple(f"B{number:02d}" for number in range(1, 21))
 MANUAL_MODEL_CHOICE = "Enter model ID manually..."
 
 COMMANDS = {
-    "/book": "Enter a structured flight booking request.",
-    "/login": "Configure an endpoint, model and API key.",
+    "/book": "Book with guided airport/airline/fare picker.",
+    "/flights": "Inspect simulated airports, airlines and scenario flights.",
+    "/trace": "Inspect detailed events, thinking and tool data from the last run.",
+    "/verbose": "Toggle expanded tool output (Ctrl+O).",
+    "/thinking": "Toggle model thinking blocks (Ctrl+T).",
+    "/login": "Configure or edit an endpoint, model and API key.",
     "/logout": "Disconnect the current session.",
-    "/model": "Select a model ID for this session.",
-    "/profile": "Select a saved connection.",
+    "/model": "Search and select a model ID for this session (Ctrl+L).",
+    "/profile": "Switch saved connection profile and persist default.",
     "/test": "Test the current live connection on both adapters.",
-    "/settings": "Choose runtime, pattern, scenario, model or schema mode.",
+    "/settings": "Choose runtime, pattern, scenario, display or profile limits.",
     "/runtime": "Switch runtime (scratch or framework).",
     "/pattern": "Switch agent pattern (react, plan-execute, hybrid).",
     "/scenario": "Choose the default scenario (B01-B20).",
-    "/run": "Run the current scenario, or /run B11 to pick one.",
+    "/run": "Run the current scenario, or /run B11 to pick a different one.",
     "/benchmark": "Run a live pilot or an official benchmark.",
     "/resume": "Resume a benchmark by experiment ID.",
     "/session": "Show the current model and booking settings.",
@@ -54,13 +61,29 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Model & Connection", ("/login", "/profile", "/model", "/test", "/logout")),
     (
         "Agent & Booking",
-        ("/book", "/settings", "/runtime", "/pattern", "/scenario", "/run"),
+        (
+            "/book",
+            "/flights",
+            "/run",
+            "/trace",
+            "/verbose",
+            "/thinking",
+            "/settings",
+            "/runtime",
+            "/pattern",
+            "/scenario",
+        ),
     ),
     ("Benchmarks", ("/benchmark", "/resume")),
     ("Session", ("/session", "/help", "/quit")),
 )
 
-ALIASES = {"/config": "/login", "/status": "/session", "/exit": "/quit"}
+ALIASES = {
+    "/config": "/login",
+    "/status": "/session",
+    "/exit": "/quit",
+    "/inspect": "/trace",
+}
 
 _RUNTIME_CHOICES: tuple[tuple[str, str], ...] = (
     ("scratch", "Custom Python orchestration"),
@@ -76,11 +99,18 @@ _BENCHMARK_CHOICES: tuple[tuple[str, str], ...] = (
     ("standard", "360 runs"),
     ("extended", "1200 runs"),
 )
+_TOGGLE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("on", "Enable"),
+    ("off", "Disable"),
+    ("toggle", "Flip current state"),
+)
 
 _PROMPT_STYLE = Style.from_dict(
     {
         "bottom-toolbar": "noreverse #888888",
         "toolbar": "noinherit #888888",
+        "rule": "#414868",
+        "prompt": "#7aa2f7 bold",
         "completion-menu.completion": "bg:#24283b #c0caf5",
         "completion-menu.completion.current": "bg:#3b4261 #ffffff bold",
         "completion-menu.meta.completion": "bg:#1f2335 #7aa2f7",
@@ -102,32 +132,38 @@ def _scenario_descriptions() -> dict[str, str]:
 
 
 class SlashCompleter(Completer):
+    """Pi-style completer: only activates when the line starts with '/'."""
+
     def get_completions(
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterable[Completion]:
         text = document.text_before_cursor.lstrip()
-        if text.startswith("/"):
-            if " " not in text:
-                prefix = text.lower()
-                for cmd, desc in COMMANDS.items():
-                    if cmd.startswith(prefix):
-                        yield Completion(
-                            cmd, start_position=-len(text), display_meta=desc
-                        )
-                return
-            cmd, _, rest = text.partition(" ")
-            resolved = ALIASES.get(cmd.lower(), cmd.lower())
-            arg = rest.lstrip()
-            start_pos = -len(arg)
-            for value, meta in _argument_options(resolved):
-                if value.lower().startswith(arg.lower()):
-                    yield Completion(value, start_position=start_pos, display_meta=meta)
+        if not text.startswith("/"):
             return
-        if text and " " not in text:
-            upper = text.upper()
-            for sid, desc in _scenario_descriptions().items():
-                if sid.startswith(upper):
-                    yield Completion(sid, start_position=-len(text), display_meta=desc)
+        if " " not in text:
+            prefix = text[1:]
+            scored: list[tuple[int, int, str, str]] = []
+            for idx, (cmd, desc) in enumerate(COMMANDS.items()):
+                ok, score = fuzzy_match(prefix, cmd[1:])
+                if ok:
+                    scored.append((score, idx, cmd, desc))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            for _, _, cmd, desc in scored:
+                yield Completion(cmd, start_position=-len(text), display_meta=desc)
+            return
+
+        cmd, _, rest = text.partition(" ")
+        resolved = ALIASES.get(cmd.lower(), cmd.lower())
+        arg = rest.lstrip()
+        start_pos = -len(arg)
+        scored_args: list[tuple[int, int, str, str]] = []
+        for idx, (value, meta) in enumerate(_argument_options(resolved)):
+            ok, score = fuzzy_match(arg, value)
+            if ok:
+                scored_args.append((score, idx, value, meta))
+        scored_args.sort(key=lambda item: (item[0], item[1]))
+        for _, _, value, meta in scored_args:
+            yield Completion(value, start_position=start_pos, display_meta=meta)
 
 
 def _argument_options(command: str) -> tuple[tuple[str, str], ...]:
@@ -137,6 +173,12 @@ def _argument_options(command: str) -> tuple[tuple[str, str], ...]:
         return _PATTERN_CHOICES
     if command in {"/scenario", "/run"}:
         return tuple(_scenario_descriptions().items())
+    if command == "/flights":
+        return (("live", "Preview current simulated live catalog"),) + tuple(
+            _scenario_descriptions().items()
+        )
+    if command in {"/verbose", "/thinking"}:
+        return _TOGGLE_CHOICES
     if command == "/benchmark":
         return _BENCHMARK_CHOICES
     if command == "/profile":
@@ -151,10 +193,42 @@ def _argument_options(command: str) -> tuple[tuple[str, str], ...]:
     return ()
 
 
+def _prompt_message() -> FormattedText:
+    width = max(20, shutil.get_terminal_size((80, 24)).columns)
+    return FormattedText([("class:rule", "─" * width + "\n"), ("class:prompt", "❯ ")])
+
+
 def _read_prompt(
     session: PromptSession[str], bottom_toolbar: Callable[[], FormattedText]
 ) -> str:
-    return session.prompt("> ", bottom_toolbar=bottom_toolbar)
+    return session.prompt(_prompt_message(), bottom_toolbar=bottom_toolbar)
+
+
+def _build_history() -> History:
+    try:
+        directory = config_path()
+        directory.mkdir(parents=True, exist_ok=True)
+        return FileHistory(str(directory / "history.txt"))
+    except OSError:
+        return InMemoryHistory()
+
+
+def _pad_two_sides(left: str, right: str, width: int) -> str:
+    gap = width - len(left) - len(right)
+    if gap >= 2:
+        return f"{left}{' ' * gap}{right}"
+    return f"{left}  {right}"
+
+
+def _parse_toggle(argument: str, current: bool, label: str) -> bool:
+    arg = argument.strip().lower()
+    if not arg or arg == "toggle":
+        return not current
+    if arg in {"on", "true", "1", "yes"}:
+        return True
+    if arg in {"off", "false", "0", "no"}:
+        return False
+    raise ValueError(f"{label} argument must be on, off, or toggle.")
 
 
 @dataclass
@@ -167,14 +241,20 @@ class SlashSession:
     runtime: str = "scratch"
     pattern: str = "react"
     scenario: str = "B01"
+    expand_tools: bool = False
+    show_thinking: bool = True
     connection: LLMConfig | None = None
     list_models: Callable[[LLMConfig], list[str]] | None = None
-    on_settings_change: Callable[[str, str, str], None] | None = None
+    on_settings_change: Callable[..., None] | None = None
     on_profile_update: Callable[[LLMConfig], None] | None = None
+    on_default_profile_change: Callable[[str], None] | None = None
     run_request: Callable[[str, str, str, LLMConfig], None] | None = None
     run_book_form: Callable[[str, str, LLMConfig], None] | None = None
-    initial_request: str | None = None
+    show_flights: Callable[[str], None] | None = None
+    show_last_trace: Callable[[], None] | None = None
+    login_picker: Callable[[str], LLMConfig | None] | None = None
     input_reader: Callable[[], str | None] | None = None
+    initial_request: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     _last_interrupt: float = 0.0
@@ -183,15 +263,30 @@ class SlashSession:
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
 
+    def sync_display_flags(self, expand_tools: bool, show_thinking: bool) -> None:
+        self.expand_tools = expand_tools
+        self.show_thinking = show_thinking
+        self._save_settings()
+
     def _save_settings(self) -> None:
-        if self.on_settings_change is not None:
+        if self.on_settings_change is None:
+            return
+        try:
+            self.on_settings_change(
+                self.runtime,
+                self.pattern,
+                self.scenario,
+                self.expand_tools,
+                self.show_thinking,
+            )
+        except TypeError:
             self.on_settings_change(self.runtime, self.pattern, self.scenario)
 
     def serve(self) -> None:
         typer.secho("flight-agent ", fg=typer.colors.CYAN, bold=True, nl=False)
         typer.secho(f"v{self.version}", dim=True)
         typer.secho(
-            "/ commands · type a booking request or B01-B20 · Ctrl+C ×2 quit",
+            "/ commands · Ctrl+L model · Ctrl+O tools · Ctrl+T thinking · Ctrl+C ×2 quit",
             dim=True,
         )
         if self.connection is not None:
@@ -210,11 +305,26 @@ class SlashSession:
 
         prompt_session: PromptSession[str] | None = None
         if self.input_reader is None:
+            kb = KeyBindings()
+
+            @kb.add("c-l")
+            def _open_model_picker(event: object) -> None:
+                event.app.exit(result="/model")  # type: ignore[attr-defined]
+
+            @kb.add("c-o")
+            def _toggle_verbose(event: object) -> None:
+                event.app.exit(result="/verbose toggle")  # type: ignore[attr-defined]
+
+            @kb.add("c-t")
+            def _toggle_thinking(event: object) -> None:
+                event.app.exit(result="/thinking toggle")  # type: ignore[attr-defined]
+
             prompt_session = PromptSession(
-                history=InMemoryHistory(),
+                history=_build_history(),
                 completer=SlashCompleter(),
                 complete_while_typing=True,
                 reserve_space_for_menu=6,
+                key_bindings=kb,
                 style=_PROMPT_STYLE,
             )
 
@@ -286,7 +396,16 @@ class SlashSession:
 
     def dispatch(self, command: str, argument: str) -> None:
         if (
-            command in {"/help", "/session", "/test", "/logout", "/settings", "/book"}
+            command
+            in {
+                "/help",
+                "/session",
+                "/test",
+                "/logout",
+                "/settings",
+                "/book",
+                "/trace",
+            }
             and argument
         ):
             raise ValueError(f"Use {command} without an argument.")
@@ -297,7 +416,7 @@ class SlashSession:
                     for name in names:
                         typer.echo(f"  {name:<12} {COMMANDS[name]}")
                 typer.secho(
-                    "Tip: type a booking request directly, or a scenario ID like B01.",
+                    "Tip: type a booking request directly, /flights to see routes, or B01-B20.",
                     dim=True,
                 )
             case "/session":
@@ -306,6 +425,30 @@ class SlashSession:
                 if self.run_book_form is None:
                     raise ValueError("Interactive booking form is unavailable.")
                 self.run_book_form(self.runtime, self.pattern, self.settings())
+            case "/flights":
+                if self.show_flights is None:
+                    raise ValueError("Flight catalog viewer is unavailable.")
+                self.show_flights(argument.strip() or self.scenario)
+            case "/trace":
+                if self.show_last_trace is None:
+                    raise ValueError("Trace viewer is unavailable.")
+                self.show_last_trace()
+            case "/verbose":
+                self.expand_tools = _parse_toggle(
+                    argument, self.expand_tools, "Tool output"
+                )
+                self._save_settings()
+                typer.echo(
+                    f"Tool output: {'expanded' if self.expand_tools else 'compact'}."
+                )
+            case "/thinking":
+                self.show_thinking = _parse_toggle(
+                    argument, self.show_thinking, "Thinking"
+                )
+                self._save_settings()
+                typer.echo(
+                    f"Thinking blocks: {'visible' if self.show_thinking else 'hidden'}."
+                )
             case "/settings":
                 self._settings_menu()
             case "/runtime":
@@ -326,10 +469,15 @@ class SlashSession:
                     self.scenario = selected
                     self._save_settings()
             case "/login":
-                name = argument or (
-                    self.connection.profile_name if self.connection else "default"
-                )
-                connection = self.setup(name, True)
+                if self.login_picker is not None and not argument:
+                    connection = self.login_picker(
+                        self.connection.profile_name if self.connection else ""
+                    )
+                else:
+                    name = argument or (
+                        self.connection.profile_name if self.connection else "default"
+                    )
+                    connection = self.setup(name, True)
                 if connection is not None:
                     self.connection = connection
                     typer.echo(f"Using {connection.profile.model}.")
@@ -347,6 +495,11 @@ class SlashSession:
                     loaded = resolve_config(ConfigSources(profile_name=profile_name))
                     assert isinstance(loaded, LLMConfig)
                     self.connection = loaded
+                    if self.on_default_profile_change is not None:
+                        self.on_default_profile_change(profile_name)
+                    typer.echo(
+                        f"Switched to profile {profile_name} ({loaded.profile.model})."
+                    )
             case "/model":
                 self._select_model(argument)
             case "/test":
@@ -384,18 +537,39 @@ class SlashSession:
                 questionary.Choice(f"Pattern      {self.pattern}", value="pattern"),
                 questionary.Choice(f"Scenario     {self.scenario}", value="scenario"),
                 questionary.Choice(f"Model        {current_model}", value="model"),
+                questionary.Choice(
+                    f"Tool output  {'expanded' if self.expand_tools else 'compact'}",
+                    value="verbose",
+                ),
+                questionary.Choice(
+                    f"Thinking     {'visible' if self.show_thinking else 'hidden'}",
+                    value="thinking",
+                ),
             ]
             if self.connection is not None:
-                choices.append(
-                    questionary.Choice(
-                        f"Schema mode  {self.connection.profile.schema_mode}",
-                        value="schema",
-                    )
+                choices.extend(
+                    [
+                        questionary.Choice(
+                            f"Schema mode  {self.connection.profile.schema_mode}",
+                            value="schema",
+                        ),
+                        questionary.Choice(
+                            f"Timeout (s)  {self.connection.profile.timeout_seconds:g}",
+                            value="timeout",
+                        ),
+                        questionary.Choice(
+                            f"Max tokens   {self.connection.profile.max_output_tokens}",
+                            value="tokens",
+                        ),
+                    ]
                 )
             choices.append(questionary.Choice("Back", value="back"))
             selected = questionary.select("Settings", choices=choices).unsafe_ask()
             if selected is None or selected == "back":
                 return
+            if selected in {"verbose", "thinking"}:
+                self.dispatch(f"/{selected}", "toggle")
+                continue
             if selected == "schema":
                 connection = self.settings()
                 mode = choose("Structured plan output", ("prompt", "native"), "")
@@ -415,6 +589,50 @@ class SlashSession:
                         self.on_profile_update(updated)
                     typer.echo(f"Schema mode set to {mode}.")
                 continue
+            if selected == "timeout":
+                connection = self.settings()
+                entered = questionary.text(
+                    "Request timeout (seconds)",
+                    default=f"{connection.profile.timeout_seconds:g}",
+                ).unsafe_ask()
+                if entered is not None and entered.strip():
+                    seconds = float(entered.strip())
+                    if seconds <= 0:
+                        raise ValueError("Timeout must be positive.")
+                    updated = connection.model_copy(
+                        update={
+                            "profile": connection.profile.model_copy(
+                                update={"timeout_seconds": seconds}
+                            )
+                        }
+                    )
+                    self.connection = updated
+                    if self.on_profile_update is not None:
+                        self.on_profile_update(updated)
+                    typer.echo(f"Timeout set to {seconds:g}s.")
+                continue
+            if selected == "tokens":
+                connection = self.settings()
+                entered = questionary.text(
+                    "Max output tokens",
+                    default=str(connection.profile.max_output_tokens),
+                ).unsafe_ask()
+                if entered is not None and entered.strip():
+                    limit = int(entered.strip())
+                    if limit <= 0:
+                        raise ValueError("Max output tokens must be positive.")
+                    updated = connection.model_copy(
+                        update={
+                            "profile": connection.profile.model_copy(
+                                update={"max_output_tokens": limit}
+                            )
+                        }
+                    )
+                    self.connection = updated
+                    if self.on_profile_update is not None:
+                        self.on_profile_update(updated)
+                    typer.echo(f"Max output tokens set to {limit}.")
+                continue
             self.dispatch(f"/{selected}", "")
 
     def _select_model(self, argument: str) -> None:
@@ -430,10 +648,15 @@ class SlashSession:
                 except (ModelError, NotImplementedError, OSError, ValueError):
                     models = []
             if models:
-                picked = questionary.select(
-                    "Model",
-                    choices=[*models, MANUAL_MODEL_CHOICE],
-                ).unsafe_ask()
+                if can_use_tui_picker():
+                    picked = pick_model_searchable(
+                        models, connection.profile.model, MANUAL_MODEL_CHOICE
+                    )
+                else:
+                    picked = questionary.select(
+                        "Model",
+                        choices=[*models, MANUAL_MODEL_CHOICE],
+                    ).unsafe_ask()
                 if picked is None:
                     return
                 if picked != MANUAL_MODEL_CHOICE:
@@ -445,11 +668,14 @@ class SlashSession:
                 selected_model = str(entered) if entered is not None else None
         if selected_model and selected_model.strip():
             model_id = selected_model.strip()
-            self.connection = connection.model_copy(
+            updated = connection.model_copy(
                 update={
                     "profile": connection.profile.model_copy(update={"model": model_id})
                 }
             )
+            self.connection = updated
+            if self.on_profile_update is not None:
+                self.on_profile_update(updated)
             typer.echo(f"Model set to {model_id}.")
 
     def benchmark(self, argument: str) -> None:
@@ -477,22 +703,28 @@ class SlashSession:
         return self.connection
 
     def toolbar(self) -> FormattedText:
-        line1 = (
-            f" {Path.cwd().name}  ·  {self.runtime}/{self.pattern} · {self.scenario}\n"
+        width = max(40, shutil.get_terminal_size((100, 24)).columns)
+        left1 = f" {Path.cwd().name} · {self.runtime}/{self.pattern} · {self.scenario}"
+        right1 = (
+            f"tools:{'expanded' if self.expand_tools else 'compact'} · "
+            f"think:{'on' if self.show_thinking else 'off'} "
         )
+        line1 = _pad_two_sides(left1, right1, width) + "\n"
         if self.input_tokens or self.output_tokens:
-            left = f" ↑{format_tokens(self.input_tokens)} ↓{format_tokens(self.output_tokens)}"
-        else:
-            left = " / commands · type a booking request or B01-B20"
-        if self.connection is not None:
-            right = (
-                f"  |  {self.connection.profile.model} ({self.connection.profile_name})"
+            left2 = (
+                f" ↑{format_tokens(self.input_tokens)} "
+                f"↓{format_tokens(self.output_tokens)}"
             )
         else:
-            right = "  |  no-model · /login"
-        return FormattedText(
-            [("class:toolbar", line1), ("class:toolbar", left + right)]
-        )
+            left2 = " /help · Ctrl+L model · Ctrl+O tools · Ctrl+T thinking"
+        if self.connection is not None:
+            right2 = (
+                f"{self.connection.profile.model} ({self.connection.profile_name}) "
+            )
+        else:
+            right2 = "no-model · /login "
+        line2 = _pad_two_sides(left2, right2, width)
+        return FormattedText([("class:toolbar", line1), ("class:toolbar", line2)])
 
     def status_line(self) -> str:
         model = self.connection.profile.model if self.connection else "No model"

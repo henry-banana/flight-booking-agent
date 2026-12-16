@@ -16,6 +16,21 @@ from flight_agent.domain.models import (
 )
 from flight_agent.environment.scenarios import ScenarioInputs
 from flight_agent.llm.contracts import Message, ModelPort
+from flight_agent.llm.parsing import extract_json_payload
+
+AIRPORTS: tuple[tuple[str, str], ...] = (
+    ("SGN", "Ho Chi Minh City (Tan Son Nhat)"),
+    ("HAN", "Hanoi (Noi Bai)"),
+    ("DAD", "Da Nang"),
+    ("CXR", "Nha Trang (Cam Ranh)"),
+    ("PQC", "Phu Quoc"),
+)
+
+AIRLINES: tuple[tuple[str, str], ...] = (
+    ("VN", "Vietnam Airlines"),
+    ("VJ", "Vietjet Air"),
+    ("QH", "Bamboo Airways"),
+)
 
 
 class ExtractedRequest(Record):
@@ -27,16 +42,15 @@ class ExtractedRequest(Record):
     preferred_airline: str | None = None
 
 
-def _strip_json_fences(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
+def is_empty_draft(draft: RequestDraft) -> bool:
+    return (
+        draft.origin is None
+        and draft.destination is None
+        and draft.departure_date is None
+        and draft.depart_before is None
+        and draft.max_price_vnd is None
+        and draft.preferred_airline is None
+    )
 
 
 def extract_request(
@@ -68,7 +82,7 @@ def extract_request(
     )
     try:
         parsed = ExtractedRequest.model_validate_json(
-            _strip_json_fences(reply.message.content)
+            extract_json_payload(reply.message.content)
         )
     except ValidationError as exc:
         raise ValueError(

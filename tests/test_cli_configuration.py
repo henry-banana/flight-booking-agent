@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -314,7 +315,7 @@ def test_print_offline_remains_explicit_for_verification(cli_env):
 
 
 def test_interactive_approval(cli_env, monkeypatch):
-    monkeypatch.setattr(cli.typer, "confirm", lambda *_, **__: False)
+    provide_answers(monkeypatch, texts=[], selects=[False], confirms=[])
     denied = cli_env.invoke(
         cli.app, ["run", "--offline", "--scenario", "B09", "--json"]
     )
@@ -593,6 +594,9 @@ def test_slash_completer_and_ctrl_c_twice_to_exit():
     cmd_items = [c.text for c in completer.get_completions(Document("/p"), event)]
     assert "/pattern" in cmd_items and "/profile" in cmd_items
 
+    fuzzy_items = [c.text for c in completer.get_completions(Document("/mod"), event)]
+    assert "/model" in fuzzy_items
+
     pattern_items = [
         c.text for c in completer.get_completions(Document("/pattern hy"), event)
     ]
@@ -608,8 +612,8 @@ def test_slash_completer_and_ctrl_c_twice_to_exit():
     ]
     assert bench_items == ["smoke", "standard", "extended"]
 
-    bare_items = [c.text for c in completer.get_completions(Document("B1"), event)]
-    assert "B11" in bare_items
+    assert [c.text for c in completer.get_completions(Document("B1"), event)] == []
+    assert [c.text for c in completer.get_completions(Document("Book"), event)] == []
 
     steps = iter(["interrupt", "/session", "interrupt", "interrupt"])
 
@@ -714,10 +718,9 @@ def test_freeform_request_interactive_and_print_confirmation_gate(cli_env, monke
     provide_answers(
         monkeypatch,
         texts=[],
-        selects=["Confirm and run"],
+        selects=["Confirm and run", False],
         confirms=[],
     )
-    monkeypatch.setattr(cli.typer, "confirm", lambda *_, **__: False)
     slash_input(monkeypatch, ["Đặt vé SGN đi DAD", "/quit"])
     monkeypatch.setattr(
         cli, "load_profiles", lambda *_: SimpleNamespace(default_profile="course")
@@ -729,12 +732,15 @@ def test_freeform_request_interactive_and_print_confirmation_gate(cli_env, monke
 
 
 def test_root_list_models_flag_and_hidden_dev_flags(cli_env, monkeypatch):
-    help_res = cli_env.invoke(cli.app, ["--help"])
+    help_res = cli_env.invoke(
+        cli.app, ["--help"], env={"NO_COLOR": "1", "TERM": "dumb"}
+    )
     assert help_res.exit_code == 0
-    assert "--offline" not in help_res.output
-    assert "--live" not in help_res.output
-    assert "--request" in help_res.output
-    assert "--list-models" in help_res.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", help_res.output)
+    assert "--offline" not in plain_help
+    assert "--live" not in plain_help
+    assert "--request" in plain_help
+    assert "--list-models" in plain_help
 
     connection = connection_for_test()
     monkeypatch.setattr(cli, "_configured", lambda profile, offline: connection)
@@ -802,3 +808,201 @@ def test_plan_invalid_diagnostics_and_clarification_retry(monkeypatch):
     answers = iter(["not-a-price", "2tr"])
     monkeypatch.setattr(cli, "_prompt", lambda *_, **__: next(answers))
     assert cli._prompt_clarification_field("max_price_vnd") == 2_000_000
+
+
+def test_transcript_thinking_tool_previews_retry_and_trace_details():
+    from flight_agent.cli.transcript import render_trace_details
+
+    buffer = io.StringIO()
+    test_console = Console(file=buffer, force_terminal=False, width=120)
+    transcript = BookingTranscript(test_console, expand_tools=False, show_thinking=True)
+    now = datetime.now(UTC)
+    flights = [
+        {
+            "flight_id": f"VN10{i}",
+            "airline": "VN",
+            "origin": "SGN",
+            "destination": "DAD",
+            "departure_date": "2026-12-20",
+            "departure_time": "08:00:00",
+            "fare": {"price_vnd": 1_500_000 + i * 100_000, "refundable": True},
+            "seats": 4,
+        }
+        for i in range(4)
+    ]
+    events = [
+        TraceEvent(
+            number=1,
+            time=now,
+            elapsed=0.1,
+            event="model_retry",
+            data={
+                "attempt": 1,
+                "max_retries": 2,
+                "delay": 1.2,
+                "category": "rate_limit",
+            },
+        ),
+        TraceEvent(
+            number=2,
+            time=now,
+            elapsed=0.2,
+            event="model_result",
+            data={
+                "reasoning": "Line 1\nLine 2\nLine 3\nLine 4",
+                "assistant_text": "Checking flights now.",
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            },
+        ),
+        TraceEvent(
+            number=3,
+            time=now,
+            elapsed=0.3,
+            event="tool_result",
+            data={
+                "call_id": "c1",
+                "tool": "search_flights",
+                "code": "OK",
+                "data": {"flights": flights},
+            },
+        ),
+    ]
+    for ev in events:
+        transcript.emit(ev)
+    compact = buffer.getvalue()
+    assert "thinking:" in compact
+    assert "more thinking lines" in compact
+    assert "Checking flights now." in compact
+    assert "VN100 (VN)" in compact
+    assert "+1 more flights" in compact
+
+    hidden_buf = io.StringIO()
+    hidden_transcript = BookingTranscript(
+        Console(file=hidden_buf, force_terminal=False, width=120),
+        expand_tools=True,
+        show_thinking=False,
+    )
+    for ev in events[1:]:
+        hidden_transcript.emit(ev)
+    expanded_out = hidden_buf.getvalue()
+    assert "thinking (hidden · Ctrl+T to show)" in expanded_out
+    assert "VN103 (VN)" in expanded_out
+
+    trace_buf = io.StringIO()
+    render_trace_details(
+        Console(file=trace_buf, force_terminal=False, width=120),
+        transcript.events,
+    )
+    trace_out = trace_buf.getvalue()
+    assert "Detailed Trace (3 events)" in trace_out
+    assert "Line 4" in trace_out
+    assert "VN103 (VN)" in trace_out
+
+
+def test_compatibility_probe_parses_fenced_and_thinking_json():
+    from flight_agent.llm.compatibility import probe
+
+    class FencedProbeModel:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages, tools, *, schema=None, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                from flight_agent.llm.contracts import ToolCall
+
+                return ModelReply(
+                    message=Message(
+                        role="assistant",
+                        tool_calls=(
+                            ToolCall(
+                                call_id="c1",
+                                name="probe_echo",
+                                arguments={"value": "roundtrip"},
+                            ),
+                        ),
+                    )
+                )
+            return ModelReply(
+                message=Message(
+                    role="assistant",
+                    content='<think>checking</think>\n```json\n{"ok": true}\n```',
+                )
+            )
+
+    res = probe(FencedProbeModel())
+    assert res["tool_roundtrip"] is True
+    assert res["structured_output"] is True
+
+
+def test_flights_profile_persistence_display_flags_and_fuzzy_match(
+    cli_env, monkeypatch
+):
+    from flight_agent.cli.widgets import fuzzy_match
+    from flight_agent.configuration.loader import load_profiles
+
+    ok, score = fuzzy_match("3.5fl", "models/gemini-3.5-flash-lite")
+    assert ok and score >= 0
+
+    provide_answers(
+        monkeypatch,
+        texts=["p1", "https://gateway.invalid/v1", "m1", "FLIGHT_LAB_TEST_KEY"],
+        selects=["environment variable"],
+        confirms=[False, True],
+    )
+    assert (
+        cli_env.invoke(cli.app, ["config", "setup", "--name", "alpha"]).exit_code == 0
+    )
+
+    provide_answers(
+        monkeypatch,
+        texts=["p2", "https://gateway.invalid/v2", "m2", "FLIGHT_LAB_TEST_KEY"],
+        selects=["environment variable"],
+        confirms=[False, True],
+    )
+    assert cli_env.invoke(cli.app, ["config", "setup", "--name", "beta"]).exit_code == 0
+
+    slash_input(
+        monkeypatch,
+        [
+            "/flights B01",
+            "/profile alpha",
+            "/verbose on",
+            "/thinking off",
+            "/quit",
+        ],
+    )
+    res = cli_env.invoke(cli.app, [])
+    assert res.exit_code == 0, res.output
+    assert "Simulated Aviation Reference" in res.output
+    assert "Scenario B01:" in res.output
+    assert "Switched to profile alpha (m1)." in res.output
+    assert load_profiles(config_path()).default_profile == "alpha"
+    settings = load_settings(config_path())
+    assert settings.expand_tools is True
+    assert settings.show_thinking is False
+
+
+def test_benchmark_runner_reports_progress_callback(tmp_path):
+    from flight_agent.evaluation.manifest import build_manifest
+    from flight_agent.evaluation.runner import BenchmarkRunner
+
+    seen: list[tuple[int, int, str, str]] = []
+    manifest = build_manifest(
+        "smoke",
+        {},
+        offline=True,
+        scenarios=("B01",),
+        variants=("scratch/react",),
+        repetitions=1,
+    )
+    runner = BenchmarkRunner(tmp_path)
+    summary = runner.run(
+        manifest,
+        FakeConfig(),
+        on_progress=lambda i, total, key, label: seen.append(
+            (i, total, key.slug(), label)
+        ),
+    )
+    assert summary["PASS"] == 1
+    assert seen == [(1, 1, "B01-01-scratch-react", "PASS")]

@@ -17,6 +17,7 @@ from langchain_openai import ChatOpenAI
 from flight_agent.configuration.models import LLMConfig
 
 from .contracts import Message, ModelReply, ToolCall, Usage
+from .parsing import split_thinking
 from .retry import invoke_with_retry
 
 
@@ -57,15 +58,20 @@ class FrameworkModel:
         model: BaseChatModel,
         on_attempt: Callable[[], None],
         config: LLMConfig | None = None,
+        on_retry: Callable[[int, int, float, str], Any] | None = None,
     ):
         self.model = model
         self.config = config
         self.on_attempt = on_attempt
+        self.on_retry = on_retry
         self._client: httpx.Client | None = None
 
     @classmethod
     def from_config(
-        cls, config: LLMConfig, on_attempt: Callable[[], None]
+        cls,
+        config: LLMConfig,
+        on_attempt: Callable[[], None],
+        on_retry: Callable[[int, int, float, str], Any] | None = None,
     ) -> "FrameworkModel":
         p = config.profile
         transport = httpx.Client(follow_redirects=False)
@@ -79,7 +85,7 @@ class FrameworkModel:
             timeout=p.timeout_seconds,
             http_client=transport,
         )
-        adapter = cls(model, on_attempt, config)
+        adapter = cls(model, on_attempt, config, on_retry)
         adapter._client = transport
         return adapter
 
@@ -117,6 +123,7 @@ class FrameworkModel:
                 min(timeout or budget, budget),
                 self.config.profile.max_retries,
                 self.on_attempt,
+                self.on_retry,
             )
         else:
             self.on_attempt()
@@ -140,13 +147,25 @@ class FrameworkModel:
             )
             for i, call in enumerate(reply.invalid_tool_calls)
         )
+        raw_content = (
+            reply.content
+            if isinstance(reply.content, str)
+            else json.dumps(reply.content)
+        )
+        inline_thought, _ = split_thinking(raw_content)
+        extra_reasoning = reply.additional_kwargs.get(
+            "reasoning_content"
+        ) or reply.additional_kwargs.get("reasoning")
+        reasoning = (
+            extra_reasoning.strip()
+            if isinstance(extra_reasoning, str) and extra_reasoning.strip()
+            else inline_thought
+        )
         usage = reply.usage_metadata
         return ModelReply(
             message=Message(
                 role="assistant",
-                content=reply.content
-                if isinstance(reply.content, str)
-                else json.dumps(reply.content),
+                content=raw_content,
                 tool_calls=tuple(calls),
             ),
             usage=Usage(
@@ -162,6 +181,7 @@ class FrameworkModel:
                 for k, v in reply.response_metadata.items()
                 if k in {"model_name", "system_fingerprint"} and isinstance(v, str)
             },
+            reasoning=reasoning,
         )
 
 

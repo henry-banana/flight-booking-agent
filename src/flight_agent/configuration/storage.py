@@ -104,5 +104,13 @@ def load_settings(directory: Path) -> UserSettings:
         return UserSettings()
 
 
+def set_default_profile(directory: Path, name: str) -> None:
+    config = load_profiles(directory)
+    if name not in config.profiles:
+        raise ValueError(f"Profile {name} is not saved")
+    updated = ConfigFile(default_profile=name, profiles=config.profiles)
+    write_json(directory / "config.json", updated.model_dump(mode="json"))
+
+
 def save_settings(directory: Path, settings: UserSettings) -> None:
     write_json(directory / "settings.json", settings.model_dump(mode="json"))

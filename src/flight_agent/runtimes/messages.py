@@ -1,5 +1,4 @@
 import json
-import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -8,24 +7,7 @@ from flight_agent.domain.models import BookingRequest
 from flight_agent.domain.planning import Plan, plan_rules
 from flight_agent.harness.core import Harness
 from flight_agent.llm.contracts import Message, ModelPort
-
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-
-
-def extract_json_payload(raw: str) -> str:
-    text = _THINK_RE.sub("", raw).strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
+from flight_agent.llm.parsing import extract_json_payload
 
 
 def initial_messages(request: BookingRequest) -> list[Message]:

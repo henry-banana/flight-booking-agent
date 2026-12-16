@@ -4,8 +4,7 @@ from flight_agent.domain.models import Record
 from flight_agent.domain.tool_contracts import ToolCode, ToolResult
 from flight_agent.harness.core import Harness
 from flight_agent.llm.contracts import Message, ModelPort
-
-from .messages import extract_json_payload
+from flight_agent.llm.parsing import extract_json_payload
 
 MATERIAL_CODES = {
     ToolCode.PRICE_CHANGED,

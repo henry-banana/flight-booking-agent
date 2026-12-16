@@ -58,31 +58,51 @@ def open_run(
     trace = TraceRecorder(secrets, on_event)
     trace.emit("variant", name=str(variant))
     harness = Harness(environment, budget, trace)
+
+    def emit_retry(attempt: int, max_retries: int, delay: float, category: str) -> None:
+        trace.emit(
+            "model_retry",
+            attempt=attempt,
+            max_retries=max_retries,
+            delay=round(delay, 2),
+            category=category,
+        )
+
     if variant.runtime == "scratch":
-        configured = model or _scratch_model(model_settings, budget)
+        configured = model or _scratch_model(model_settings, budget, emit_retry)
         runtime = _scratch(variant.pattern, harness, configured)
     else:
-        configured = model or _framework_model(model_settings, budget)
+        configured = model or _framework_model(model_settings, budget, emit_retry)
         runtime = _framework(variant.pattern, harness, configured)
     return RunSession(
         runtime, environment, trace, budget, getattr(configured, "close", None)
     )
 
 
-def _scratch_model(settings: LLMConfig | FakeConfig, budget: RunBudget) -> ModelPort:
+def _scratch_model(
+    settings: LLMConfig | FakeConfig,
+    budget: RunBudget,
+    on_retry: Callable[[int, int, float, str], Any] | None = None,
+) -> ModelPort:
     if isinstance(settings, FakeConfig):
         return OfflineModel(OfflineBrain(), budget.model_attempt)
     from flight_agent.llm.native import OpenAICompatibleModel
 
-    return OpenAICompatibleModel(settings, budget.model_attempt)
+    return OpenAICompatibleModel(settings, budget.model_attempt, on_retry=on_retry)
 
 
-def _framework_model(settings: LLMConfig | FakeConfig, budget: RunBudget) -> ModelPort:
+def _framework_model(
+    settings: LLMConfig | FakeConfig,
+    budget: RunBudget,
+    on_retry: Callable[[int, int, float, str], Any] | None = None,
+) -> ModelPort:
     from flight_agent.llm.contracts import ToolCall
     from flight_agent.llm.framework import FrameworkModel, ScriptedChatModel
 
     if isinstance(settings, LLMConfig):
-        return FrameworkModel.from_config(settings, budget.model_attempt)
+        return FrameworkModel.from_config(
+            settings, budget.model_attempt, on_retry=on_retry
+        )
     brain = OfflineBrain()
 
     def respond(messages: Any):

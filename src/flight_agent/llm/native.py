@@ -8,6 +8,7 @@ from openai import OpenAI
 from flight_agent.configuration.models import LLMConfig
 
 from .contracts import Message, ModelReply, ToolCall, Usage
+from .parsing import split_thinking
 from .retry import invoke_with_retry
 
 
@@ -26,10 +27,15 @@ def interpret_call(call_id: str, name: str, arguments: str) -> ToolCall:
 
 class OpenAICompatibleModel:
     def __init__(
-        self, config: LLMConfig, on_attempt: Callable[[], None], client: Any = None
+        self,
+        config: LLMConfig,
+        on_attempt: Callable[[], None],
+        client: Any = None,
+        on_retry: Callable[[int, int, float, str], Any] | None = None,
     ):
         self.config = config
         self.on_attempt = on_attempt
+        self.on_retry = on_retry
         self.client = client or OpenAI(
             api_key=config.key.get_secret_value(),
             base_url=config.profile.canonical_url(),
@@ -92,13 +98,24 @@ class OpenAICompatibleModel:
             min(timeout or settings.timeout_seconds, settings.timeout_seconds),
             settings.max_retries,
             self.on_attempt,
+            self.on_retry,
         )
         primary = response.choices[0]
         usage = response.usage
+        raw_content = primary.message.content or ""
+        inline_thought, _ = split_thinking(raw_content)
+        raw_reasoning = getattr(primary.message, "reasoning_content", None) or getattr(
+            primary.message, "reasoning", None
+        )
+        reasoning = (
+            raw_reasoning.strip()
+            if isinstance(raw_reasoning, str) and raw_reasoning.strip()
+            else inline_thought
+        )
         return ModelReply(
             message=Message(
                 role="assistant",
-                content=primary.message.content or "",
+                content=raw_content,
                 tool_calls=tuple(
                     interpret_call(call.id, call.function.name, call.function.arguments)
                     for call in (primary.message.tool_calls or [])
@@ -121,4 +138,5 @@ class OpenAICompatibleModel:
                 }.items()
                 if isinstance(value, str)
             },
+            reasoning=reasoning,
         )

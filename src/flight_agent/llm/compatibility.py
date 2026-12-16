@@ -5,6 +5,7 @@ from pydantic import BaseModel, StrictBool, ValidationError
 from flight_agent.configuration.models import LLMConfig
 
 from .contracts import Message, ModelError, ModelPort
+from .parsing import extract_json_payload
 
 
 class CapabilityAnswer(BaseModel):
@@ -46,7 +47,9 @@ def probe(model: ModelPort) -> dict[str, Any]:
         schema=CapabilityAnswer.model_json_schema(),
     )
     try:
-        parsed = CapabilityAnswer.model_validate_json(structured.message.content)
+        parsed = CapabilityAnswer.model_validate_json(
+            extract_json_payload(structured.message.content)
+        )
     except ValidationError:
         raise ModelError("structured_output_unverified") from None
     if not parsed.ok:

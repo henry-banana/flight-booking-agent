@@ -26,6 +26,7 @@ from flight_agent.llm.contracts import (
     ModelReply,
     ToolCall,
 )
+from flight_agent.llm.parsing import split_thinking
 
 from .completion import verify_completion
 from .handoff import matches_handoff
@@ -65,14 +66,32 @@ class Harness:
         schema: dict[str, Any] | None = None,
     ) -> ModelReply:
         timeout = self.budget.start_model()
-        self.trace.emit("model_call", phase="decision" if tools else "structured")
+        phase = "decision" if tools else "structured"
+        self.trace.emit("model_call", phase=phase)
         reply = model.invoke(messages, tools, schema=schema, timeout=timeout)
         self.budget.record_usage(reply.usage.total_tokens if reply.usage else None)
+        inline_thought, visible_text = split_thinking(reply.message.content)
+        reasoning = reply.reasoning or inline_thought
+        extra: dict[str, Any] = {}
+        if reasoning:
+            extra["reasoning"] = reasoning[:2000]
+        if phase == "decision" and visible_text:
+            extra["assistant_text"] = visible_text[:1200]
+        if reply.message.tool_calls:
+            extra["tool_calls"] = [
+                {
+                    "call_id": call.call_id,
+                    "tool": call.name,
+                    "arguments": call.arguments,
+                }
+                for call in reply.message.tool_calls
+            ]
         self.trace.emit(
             "model_result",
             finish_reason=reply.finish_reason,
             usage=reply.usage.model_dump() if reply.usage else None,
             backend=reply.metadata,
+            **extra,
         )
         return reply
 
@@ -254,6 +273,8 @@ class Harness:
             call_id=call.call_id,
             tool=call.name,
             code=dispatch_reply.code.value,
+            data=dispatch_reply.data,
+            message=dispatch_reply.message,
         )
         if dispatch_reply.code.retryable:
             self._retry_counts[fingerprint] += 1

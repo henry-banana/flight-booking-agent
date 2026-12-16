@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 from pathlib import Path
@@ -87,7 +88,13 @@ class BenchmarkRunner:
     def __init__(self, output: Path):
         self.output = output
 
-    def run(self, manifest: Manifest, config: LLMConfig | FakeConfig) -> dict[str, Any]:
+    def run(
+        self,
+        manifest: Manifest,
+        config: LLMConfig | FakeConfig,
+        *,
+        on_progress: Callable[[int, int, RunKey, str], None] | None = None,
+    ) -> dict[str, Any]:
         directory = self.output / manifest.experiment_id
         with runner_lock(directory):
             path = directory / "manifest.json"
@@ -104,33 +111,51 @@ class BenchmarkRunner:
                 (float(rates_value[0]), float(rates_value[1])) if rates_value else None
             )
 
-            def perform(planned: RunKey) -> str | None:
+            def perform(planned: RunKey) -> tuple[str | None, str]:
                 run_directory = directory / "runs" / planned.slug()
                 prior = [
                     json.loads(marker.read_text(encoding="utf-8"))
                     for marker in run_directory.glob("attempt-*/complete.json")
                 ]
                 if any(row["verdict"] != "BLOCKED" for row in prior):
-                    return None
+                    return None, "SKIPPED"
                 if any(row.get("infrastructure") == "provider_error" for row in prior):
-                    return None
-                return _case(planned, next_attempt(run_directory), config, rates)
+                    return None, "SKIPPED"
+                attempt_dir = next_attempt(run_directory)
+                blocked = _case(planned, attempt_dir, config, rates)
+                marker = json.loads(
+                    (attempt_dir / "complete.json").read_text(encoding="utf-8")
+                )
+                return blocked, str(marker.get("verdict", "DONE"))
 
+            total = len(manifest.run_order)
             concurrency = int(manifest.inputs["concurrency"])
             if concurrency == 1:
-                for planned in manifest.run_order:
-                    if perform(planned) in {"quota", "auth"}:
+                for idx, planned in enumerate(manifest.run_order, start=1):
+                    blocked, label = perform(planned)
+                    if on_progress is not None:
+                        on_progress(idx, total, planned, label)
+                    if blocked in {"quota", "auth"}:
                         break
             else:
                 if not manifest.offline:
                     raise ValueError("Live runs must be sequential")
+                completed = 0
                 with ThreadPoolExecutor(max_workers=concurrency) as worker:
                     for batch in batched(manifest.run_order, concurrency):
-                        list(worker.map(perform, batch))
+                        outcomes = list(worker.map(perform, batch))
+                        for planned, (_, label) in zip(batch, outcomes, strict=True):
+                            completed += 1
+                            if on_progress is not None:
+                                on_progress(completed, total, planned, label)
             return write_report(directory, manifest)
 
     def resume(
-        self, experiment_id: str, config: LLMConfig | FakeConfig
+        self,
+        experiment_id: str,
+        config: LLMConfig | FakeConfig,
+        *,
+        on_progress: Callable[[int, int, RunKey, str], None] | None = None,
     ) -> dict[str, Any]:
         if len(experiment_id) != 12 or any(
             c not in "0123456789abcdef" for c in experiment_id
@@ -174,4 +199,4 @@ class BenchmarkRunner:
             raise ValueError(
                 "Resume refused: execution inputs, code or dependency identity changed"
             )
-        return self.run(manifest, config)
+        return self.run(manifest, config, on_progress=on_progress)

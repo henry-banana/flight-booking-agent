@@ -30,6 +30,7 @@ class ModelReply(Record):
     usage: Usage | None = None
     finish_reason: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
+    reasoning: str | None = None
 
 
 class ModelPort(Protocol):

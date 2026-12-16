@@ -111,3 +111,5 @@ class UserSettings(Record):
     runtime: Literal["scratch", "framework"] = "scratch"
     pattern: Literal["react", "plan-execute", "hybrid"] = "react"
     scenario: Annotated[str, Field(pattern=r"^B(0[1-9]|1[0-9]|20)$")] = "B01"
+    expand_tools: bool = False
+    show_thinking: bool = True
